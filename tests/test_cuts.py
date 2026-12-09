@@ -1,5 +1,8 @@
 from backend.bytefence.cut_registry import MODULES, all_cuts
 
+# 已落地实现的切口不再是空桩：第 5 刀 CRC 区与载荷错位禁入册（乙路径）。
+IMPLEMENTED_CUTS = {5}
+
 
 def test_fifteen_cuts_registered():
     book = all_cuts()
@@ -10,6 +13,8 @@ def test_fifteen_cuts_registered():
 def test_each_cut_pending(authed):
     client, headers = authed
     for mod in MODULES:
+        if mod.CUT_NO in IMPLEMENTED_CUTS:
+            continue
         if mod.CUT_NO == 15:
             response = client.post(mod.PATH, headers=headers, json={})
         elif mod.CUT_NO == 10:

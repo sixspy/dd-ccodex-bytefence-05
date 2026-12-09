@@ -95,9 +95,21 @@ def latest_snapshot(conn) -> dict:
         }
     rec = conn.execute("SELECT COUNT(*) AS c FROM official_records").fetchone()
     snap["official_total"] = int(rec["c"] or 0)
+    # 切口 5：隔离台里的 CRC 错位计数须上看板，错位未清零不得轻亮齐套绿。
+    mis_row = conn.execute(
+        "SELECT COUNT(*) AS c FROM isolated_drafts WHERE reason = ?",
+        ("CRC 区与载荷错位",),
+    ).fetchone()
+    snap["crc_misalign_count"] = int(mis_row["c"] or 0)
     snap["heap_limit_kb"] = 8192
     snap["peak_limit_kb"] = 12288
     snap["budget"] = decode_budget_flags(snap)
+    # 存在错位隔离草稿时，即使资源指标都在阈内也不许标齐套绿（三面同时达标才算真绿）。
+    if snap["crc_misalign_count"] > 0:
+        snap["budget"]["all_ok"] = False
+        snap["budget"]["crc_aligned"] = False
+    else:
+        snap["budget"]["crc_aligned"] = True
     snap["stability"] = stability_score(
         snap["decode_heap_kb"], snap["peak_heap_kb"], snap["rejects_count"]
     )

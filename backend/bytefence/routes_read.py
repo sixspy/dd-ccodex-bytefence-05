@@ -158,6 +158,12 @@ def decode_preview(body: PreviewIn, user: dict = Depends(user_dep)):
         tree["operator"] = user["display_name"]
         if raw:
             tree["raw_len"] = len(raw)
+        # 切口 5：含 CRC 标签的帧，对齐核验失败时解码预览不得标通过（防假绿）。
+        crc_alignment = tree.get("crc_alignment")
+        if tree.get("ok") and crc_alignment and not crc_alignment.get("ok"):
+            tree["ok"] = False
+            tree["reason"] = crc_alignment.get("reason")
+            tree["crc_blocked"] = True
         return tree
 
     return _read(_preview)

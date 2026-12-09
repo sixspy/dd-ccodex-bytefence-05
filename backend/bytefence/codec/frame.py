@@ -36,6 +36,9 @@ PARTIAL_REASONS = frozenset(
     {"数据过短", "标签或长度截断", "声明长度超出缓冲"},
 )
 
+# 切口 5：CRC 区与载荷边界错位（覆盖范围谎称 / CRC 未紧贴真实载荷）。
+CRC_MISALIGN_REASON = "CRC 区与载荷错位"
+
 
 @dataclass
 class TlvNode:
@@ -213,6 +216,109 @@ def _parse_tlv_sequence(
     return nodes, None, pos
 
 
+def _iter_tlv_raw(buf: bytes, offset: int, *, depth: int, max_depth: int, max_tlv: int):
+    """按原始字节邻接关系产出 (tag, value, 子序列buf/None, 错误/None)。
+
+    与宽松解析不同，这里保留每个 TLV 在序列里的物理先后，供 CRC 对齐核验：
+    CRC 标签必须在序列上紧贴它所覆盖的真实载荷，中间不允许插入任何其它 TLV。
+    """
+    pos = offset
+    count = 0
+    while pos < len(buf):
+        if count >= max_tlv:
+            yield None, None, None, "TLV 数量超限"
+            return
+        if pos + 6 > len(buf):
+            yield None, None, None, "标签或长度截断"
+            return
+        tag, length = struct.unpack(">HI", buf[pos : pos + 6])
+        head = pos
+        pos += 6
+        if length > len(buf) - pos:
+            yield None, None, None, "声明长度超出缓冲"
+            return
+        value = buf[pos : pos + length]
+        pos += length
+        count += 1
+        child_buf = None
+        if tag in (TAG_NESTED, TAG_DEFLATE):
+            if depth + 1 > max_depth:
+                yield None, None, None, "嵌套深度超限"
+                return
+            if tag == TAG_DEFLATE:
+                try:
+                    child_buf = zlib.decompress(value)
+                except zlib.error:
+                    yield None, None, None, "压缩块无法展开"
+                    return
+            else:
+                child_buf = value
+        yield (tag, value, head), child_buf, None, None
+
+
+def verify_crc_alignment(
+    data: bytes,
+    *,
+    max_depth: int = DEFAULT_MAX_DEPTH,
+    max_tlv: int = DEFAULT_MAX_TLV,
+) -> dict:
+    """核验整帧所有 CRC32 标签的覆盖范围与真实载荷是否对齐。
+
+    判定为错位（return ok=False）的情形：
+      1. CRC 标签在物理序列上没有紧贴可覆盖载荷（前面是另一个 CRC / 填充 / 帧首）；
+      2. CRC 宽度不是 4 字节；
+      3. CRC 存储值 != 紧贴载荷的 CRC32（覆盖窗口被挪动，罩错区间）。
+    嵌套容器与 deflate 内层递归同样核验。
+    """
+    if len(data) < HEADER_LEN:
+        return {"ok": False, "reason": "数据过短", "at_offset": 0, "crc_total": 0, "crc_failed": 1}
+    if data[:4] != MAGIC:
+        return {"ok": False, "reason": "魔数不是 BF02", "at_offset": 0, "crc_total": 0, "crc_failed": 1}
+
+    counters = {"total": 0, "failed": 0}
+
+    def walk(buf: bytes, depth: int, base: int) -> str | None:
+        prev_coverable: bytes | None = None  # 序列上紧贴当前位置的可覆盖载荷
+        for item, child_buf, err, err_text in _iter_tlv_raw(
+            buf, 0, depth=depth, max_depth=max_depth, max_tlv=max_tlv
+        ):
+            if err is not None:
+                return err_text
+            tag, value, head = item
+            if tag == TAG_CRC32:
+                counters["total"] += 1
+                misaligned = (
+                    len(value) != 4
+                    or prev_coverable is None
+                    or struct.unpack(">I", value)[0] != _crc32_bytes(prev_coverable)
+                )
+                if misaligned:
+                    counters["failed"] += 1
+                    return CRC_MISALIGN_REASON
+                # 已消费的 CRC 自身不能充当下一个 CRC 的载荷
+                prev_coverable = None
+            elif tag in (TAG_NESTED, TAG_DEFLATE):
+                sub_err = walk(child_buf, depth + 1, base)
+                if sub_err is not None:
+                    return sub_err
+                prev_coverable = value
+            else:
+                # 填充、字典项/引用等任何 TLV 插在载荷与 CRC 之间都会打断邻接关系
+                prev_coverable = value
+        return None
+
+    reason = walk(data[HEADER_LEN:], 0, HEADER_LEN)
+    if reason is not None:
+        return {
+            "ok": False,
+            "reason": reason,
+            "at_offset": HEADER_LEN,
+            "crc_total": counters["total"],
+            "crc_failed": max(1, counters["failed"]),
+        }
+    return {"ok": True, "reason": None, "at_offset": len(data), "crc_total": counters["total"], "crc_failed": 0}
+
+
 def _collect_records(nodes: list[TlvNode], out: list[dict[str, Any]]) -> None:
     for node in nodes:
         if node.tag == TAG_PAYLOAD and node.resolved_text:
@@ -288,12 +394,45 @@ def preview_tree(data: bytes) -> dict[str, Any]:
     parsed = decode_container(data, allow_trailing=True)
     if isinstance(parsed, DecodeReject):
         return {"ok": False, "reason": parsed.reason, "byte_len": parsed.byte_len}
+    result = {
+        "ok": True,
+        "version": parsed.version,
+        "tlv_count": len(parsed.nodes),
+        "records": parsed.records,
+        "tree": [_tree_dict(n) for n in parsed.nodes],
+    }
+    # 帧内若带 CRC 标签，额外给出对齐核验面，供解码预览识别「假绿」。
+    if any(_node_has_tag(n, TAG_CRC32) for n in parsed.nodes):
+        result["crc_alignment"] = verify_crc_alignment(data)
+    return result
+
+
+def _node_has_tag(node: TlvNode, tag: int) -> bool:
+    if node.tag == tag:
+        return True
+    return any(_node_has_tag(child, tag) for child in node.children)
+
+
+def strict_preview(data: bytes) -> dict[str, Any]:
+    """解码预览严格面：CRC 错位即判拒解，绝不标通过。"""
+    parsed = decode_container(data, allow_trailing=False)
+    if isinstance(parsed, DecodeReject):
+        return {"ok": False, "reason": parsed.reason, "byte_len": parsed.byte_len}
+    alignment = verify_crc_alignment(data)
+    if not alignment["ok"]:
+        return {
+            "ok": False,
+            "reason": alignment["reason"],
+            "byte_len": len(data),
+            "crc_alignment": alignment,
+        }
     return {
         "ok": True,
         "version": parsed.version,
         "tlv_count": len(parsed.nodes),
         "records": parsed.records,
         "tree": [_tree_dict(n) for n in parsed.nodes],
+        "crc_alignment": alignment,
     }
 
 

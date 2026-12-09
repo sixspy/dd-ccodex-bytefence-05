@@ -219,7 +219,19 @@ if (!window.Vue) {
             body,
             token: needAuth ? this.token : undefined,
           });
-          this.pendingText = res.detail || "切口待写";
+          if (cut.cut === 5) {
+            if (res.outcome === "isolated_misaligned") {
+              this.pendingText = `CRC 错位拒写 → 隔离草稿 #${(res.isolated_ids || []).join(",")}，正式册零增（${res.official_before}→${res.official_after}）`;
+            } else if (res.outcome === "official_write") {
+              this.pendingText = `CRC 对齐通过 → 正式册新增 ${(res.official_ids || []).length} 条（${res.official_before}→${res.official_after}）`;
+            } else {
+              this.pendingText = res.detail || "CRC 切口已拒写";
+            }
+            await this.loadSession(this.sessionCode);
+            this.perf = await request("/api/fence/perf/snapshot", { token: this.token });
+          } else {
+            this.pendingText = res.detail || "切口待写";
+          }
         } catch (err) {
           this.error = err.message;
         }

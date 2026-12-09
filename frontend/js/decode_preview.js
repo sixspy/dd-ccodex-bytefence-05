@@ -30,7 +30,13 @@ export const DecodePreview = {
       </div>
       <div v-if="preview" class="preview-body">
         <p v-if="!preview.ok" class="reject-line">拒解：{{ preview.reason }}（{{ bytesText(preview.byte_len || preview.raw_len) }}）</p>
+        <p v-else-if="preview.crc_alignment && !preview.crc_alignment.ok" class="reject-line">
+          CRC 对齐核验未过：{{ preview.crc_alignment.reason }}
+        </p>
         <template v-else>
+          <p v-if="preview.crc_alignment" class="num">
+            CRC 对齐核验通过（覆盖 {{ preview.crc_alignment.crc_total }} 段）
+          </p>
           <p>版本 {{ preview.version }} · TLV {{ preview.tlv_count }} · 记录 {{ (preview.records || []).length }}</p>
           <ul class="tree-list">
             <li v-for="(node, idx) in preview.tree || []" :key="idx">
